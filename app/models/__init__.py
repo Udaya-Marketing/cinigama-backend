@@ -8,6 +8,16 @@ from app.models.search import SearchSession
 from app.models.job import PhotoProcessingJob
 from app.models.audit import AuditLog
 from app.models.restricted_face import RestrictedFace
+from app.models.crew import (
+    CrewPayment,
+    CrewPaymentTransaction,
+    EventCrewAssignment,
+    EventLocation,
+    EventManagementStaff,
+    EventTeam,
+    TeamType,
+    Worker,
+)
 
 __all__ = [
     "Base",
@@ -22,5 +32,13 @@ __all__ = [
     "PhotoProcessingJob",
     "AuditLog",
     "RestrictedFace",
+    "TeamType",
+    "Worker",
+    "EventLocation",
+    "EventManagementStaff",
+    "EventTeam",
+    "EventCrewAssignment",
+    "CrewPayment",
+    "CrewPaymentTransaction",
 ]
 

@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from app.models.access import EventAccess
     from app.models.search import SearchSession
     from app.models.restricted_face import RestrictedFace
+    from app.models.crew import EventLocation, EventManagementStaff, EventTeam
 
 
 class Event(Base, TimestampMixin):
@@ -76,6 +77,21 @@ class Event(Base, TimestampMixin):
     )
     restricted_faces: Mapped[List["RestrictedFace"]] = relationship(
         "RestrictedFace",
+        back_populates="event",
+        cascade="all, delete-orphan",
+    )
+    locations: Mapped[List["EventLocation"]] = relationship(
+        "EventLocation",
+        back_populates="event",
+        cascade="all, delete-orphan",
+    )
+    management_staff: Mapped[List["EventManagementStaff"]] = relationship(
+        "EventManagementStaff",
+        back_populates="event",
+        cascade="all, delete-orphan",
+    )
+    teams: Mapped[List["EventTeam"]] = relationship(
+        "EventTeam",
         back_populates="event",
         cascade="all, delete-orphan",
     )
