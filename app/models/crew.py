@@ -31,6 +31,9 @@ class Worker(Base, TimestampMixin):
     __tablename__ = "workers"
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        GUID, ForeignKey("users.id", ondelete="SET NULL"), unique=True, nullable=True, index=True
+    )
     full_name: Mapped[str] = mapped_column(String(255), nullable=False)
     mobile: Mapped[str] = mapped_column(String(30), unique=True, nullable=False, index=True)
     email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
@@ -40,6 +43,8 @@ class Worker(Base, TimestampMixin):
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
         GUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
+
+    user: Mapped[Optional["User"]] = relationship("User", foreign_keys=[user_id])
 
     assignments: Mapped[List["EventCrewAssignment"]] = relationship(
         "EventCrewAssignment", back_populates="worker", cascade="all, delete-orphan"
@@ -215,3 +220,4 @@ class CrewPaymentTransaction(Base):
 
 Index("idx_event_crew_event_worker", EventCrewAssignment.event_id, EventCrewAssignment.worker_id)
 Index("idx_crew_payments_event_scope", CrewPayment.event_id, CrewPayment.payment_scope)
+

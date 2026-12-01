@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_async_db, get_current_user, require_organiser
+from app.core.exceptions import PermissionDeniedError
 from app.models.crew import CrewPayment
 from app.models.user import User
 from app.schemas.crew import (
@@ -25,8 +26,12 @@ from app.schemas.crew import (
     TeamTypeCreate,
     TeamTypeRead,
     TeamTypeUpdate,
+    WorkerAssignedEventSummary,
     WorkerCreate,
+    WorkerEventDetailRead,
     WorkerRead,
+    WorkerRegisterRequest,
+    WorkerRegisterResponse,
     WorkerUpdate,
 )
 from app.schemas.response import APIResponse, PaginatedResponse
@@ -143,14 +148,14 @@ async def create_worker(
 @router.get(
     "/workers",
     response_model=PaginatedResponse[WorkerRead],
-    summary="List all workers with search and pagination",
+    summary="List all workers with search and pagination (Organiser/Admin only)",
 )
 async def list_workers(
     search: Optional[str] = Query(None, description="Search by name, mobile, or email"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_async_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_organiser),
 ):
     items, total = await CrewService.list_workers(db, search=search, page=page, page_size=page_size)
     total_pages = (total + page_size - 1) // page_size if total > 0 else 1
@@ -163,6 +168,86 @@ async def list_workers(
         total_pages=total_pages,
         has_next=page < total_pages,
         has_prev=page > 1,
+    )
+
+
+@router.post(
+    "/workers/register",
+    response_model=APIResponse[WorkerRegisterResponse],
+    status_code=status.HTTP_201_CREATED,
+    summary="Register as a worker and obtain access tokens",
+)
+async def register_worker(
+    payload: WorkerRegisterRequest,
+    db: AsyncSession = Depends(get_async_db),
+):
+    res = await CrewService.register_worker(db, payload)
+    return APIResponse(
+        success=True,
+        message="Worker registered successfully",
+        data=res,
+    )
+
+
+@router.get(
+    "/workers/me",
+    response_model=APIResponse[WorkerRead],
+    summary="Get profile of the currently logged-in registered worker",
+)
+async def get_my_worker_profile(
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
+):
+    worker = await CrewService.get_worker_for_user(db, current_user)
+    return APIResponse(
+        success=True,
+        message="Worker profile retrieved",
+        data=WorkerRead.model_validate(worker),
+    )
+
+
+@router.get(
+    "/workers/me/events",
+    response_model=PaginatedResponse[WorkerAssignedEventSummary],
+    summary="List ONLY events assigned to the logged-in registered worker",
+)
+async def list_my_assigned_events(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
+):
+    items, total = await CrewService.list_my_assigned_events(
+        db, current_user, page=page, page_size=page_size
+    )
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+    return PaginatedResponse(
+        success=True,
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+        has_next=page < total_pages,
+        has_prev=page > 1,
+    )
+
+
+@router.get(
+    "/workers/me/events/{event_id}",
+    response_model=APIResponse[WorkerEventDetailRead],
+    summary="Get event details for an assigned event (registered workers only; 403 if not assigned)",
+)
+async def get_my_assigned_event_detail(
+    event_id: str,
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
+):
+    detail = await CrewService.get_my_assigned_event_detail(db, event_id, current_user)
+    return APIResponse(
+        success=True,
+        message="Assigned event details retrieved",
+        data=detail,
     )
 
 
@@ -213,6 +298,10 @@ async def get_worker_history(
     db: AsyncSession = Depends(get_async_db),
     current_user: User = Depends(get_current_user),
 ):
+    if current_user.role not in ("admin", "organiser"):
+        me_worker = await CrewService.get_worker_for_user(db, current_user)
+        if me_worker.id != worker_id:
+            raise PermissionDeniedError("You can only view your own work history")
     history = await CrewService.get_worker_assignment_history(db, worker_id)
     return APIResponse(
         success=True,
@@ -247,12 +336,14 @@ async def add_event_location(
 @router.get(
     "/events/{event_id}/locations",
     response_model=APIResponse[List[EventLocationRead]],
-    summary="List all locations & schedules for an event",
+    summary="List all locations & schedules for an event (organisers & assigned workers only)",
 )
 async def list_event_locations(
     event_id: str,
     db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
 ):
+    await CrewService.verify_event_crew_access(db, event_id, current_user)
     items = await CrewService.list_event_locations(db, event_id)
     return APIResponse(
         success=True,
@@ -326,12 +417,14 @@ async def assign_management_staff(
 @router.get(
     "/events/{event_id}/management-staff",
     response_model=APIResponse[List[EventManagementStaffRead]],
-    summary="List Event Manager and Event Coordinators for an event",
+    summary="List Event Manager and Event Coordinators for an event (organisers & assigned workers only)",
 )
 async def list_management_staff(
     event_id: str,
     db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
 ):
+    await CrewService.verify_event_crew_access(db, event_id, current_user)
     items = await CrewService.list_management_staff(db, event_id)
     return APIResponse(
         success=True,
@@ -385,12 +478,14 @@ async def create_event_team(
 @router.get(
     "/events/{event_id}/teams",
     response_model=APIResponse[List[EventTeamRead]],
-    summary="List all teams for an event",
+    summary="List all teams for an event (organisers & assigned workers only)",
 )
 async def list_event_teams(
     event_id: str,
     db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
 ):
+    await CrewService.verify_event_crew_access(db, event_id, current_user)
     teams = await CrewService.list_event_teams(db, event_id)
     return APIResponse(
         success=True,
@@ -464,14 +559,16 @@ async def assign_worker_to_team(
 @router.get(
     "/events/{event_id}/crew",
     response_model=APIResponse[List[EventCrewAssignmentRead]],
-    summary="List all crew assignments and availability statuses for an event",
+    summary="List all crew assignments and availability statuses for an event (organisers & assigned workers only)",
 )
 async def list_event_assignments(
     event_id: str,
     team_id: Optional[uuid.UUID] = Query(None),
     availability_status: Optional[str] = Query(None, pattern="^(pending|confirmed|declined)$"),
     db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
 ):
+    await CrewService.verify_event_crew_access(db, event_id, current_user)
     items = await CrewService.list_event_assignments(
         db, event_id, team_id=team_id, availability_status=availability_status
     )
@@ -564,7 +661,7 @@ async def create_payment(
 @router.get(
     "/events/{event_id}/payments",
     response_model=APIResponse[List[CrewPaymentRead]],
-    summary="List payment records for an event",
+    summary="List payment records for an event (organisers see all; assigned workers see their own)",
 )
 async def list_event_payments(
     event_id: str,
@@ -574,6 +671,9 @@ async def list_event_payments(
     db: AsyncSession = Depends(get_async_db),
     current_user: User = Depends(get_current_user),
 ):
+    _, worker = await CrewService.verify_event_crew_access(db, event_id, current_user)
+    if worker is not None:
+        worker_id = worker.id
     items = await CrewService.list_event_payments(
         db, event_id, payment_scope=payment_scope, worker_id=worker_id, team_id=team_id
     )
@@ -595,7 +695,10 @@ async def get_payment(
     db: AsyncSession = Depends(get_async_db),
     current_user: User = Depends(get_current_user),
 ):
+    _, worker = await CrewService.verify_event_crew_access(db, event_id, current_user)
     payment = await CrewService.get_payment(db, event_id, payment_id)
+    if worker is not None and payment.worker_id != worker.id:
+        raise PermissionDeniedError("You can only view your own payment details")
     return APIResponse(
         success=True,
         message="Payment details retrieved",
@@ -642,3 +745,4 @@ async def add_payment_transaction(
         message=f"Recorded {payload.transaction_type} transaction of {payload.amount}",
         data=_to_payment_read(payment),
     )
+

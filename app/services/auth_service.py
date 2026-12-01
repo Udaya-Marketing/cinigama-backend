@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AuthenticationError, ConflictError
 from app.core.security import (
@@ -9,6 +9,7 @@ from app.core.security import (
     hash_password,
     verify_password,
 )
+from app.models.crew import Worker
 from app.models.user import User
 from app.schemas.token import TokenResponse
 from app.schemas.user import UserCreate
@@ -32,6 +33,20 @@ class AuthService:
             is_active=True,
         )
         db.add(user)
+        await db.flush()
+
+        # If registering as a worker and a pre-created Worker profile shares this email, link it
+        if user.role == "worker":
+            w_res = await db.execute(
+                select(Worker).where(
+                    func.lower(Worker.email) == user.email.lower(),
+                    Worker.user_id.is_(None),
+                )
+            )
+            existing_worker = w_res.scalar_one_or_none()
+            if existing_worker:
+                existing_worker.user_id = user.id
+
         await db.commit()
         await db.refresh(user)
         return user

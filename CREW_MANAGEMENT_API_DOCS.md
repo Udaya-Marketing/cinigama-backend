@@ -72,6 +72,37 @@ curl -X POST "https://api.cinigama.in/api/v1/workers" \
 ### 2.5 Get Cross-Event Work History
 `GET /api/v1/workers/{worker_id}/history`
 - Returns all events, teams, team types, locations, and availability confirmation records for this worker (e.g., Candid Photography in Event A, Catering in Event B).
+- Organisers/admins can view any worker's history; registered workers can only view their own history.
+
+### 2.6 Worker Self-Registration & Assigned Events Access
+> **Access Control Rule**: Only **registered workers** can view event details, and **only for events they are assigned to** (via team assignment, team coordinator, or event management staff). Unassigned events return `403 Forbidden`.
+
+#### Register as a Worker
+`POST /api/v1/workers/register`
+```bash
+curl -X POST "https://api.cinigama.in/api/v1/workers/register" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "full_name": "Arun Kumar",
+    "mobile": "+919876543210",
+    "email": "arun@example.com",
+    "password": "StrongPassword123!",
+    "address": "12 Gandhi Road, Namakkal"
+  }'
+```
+*If an organiser already created a worker profile with that mobile/email, it automatically links to the new account and returns JWT access & refresh tokens.*
+
+#### Get Logged-in Worker Profile
+`GET /api/v1/workers/me` (`Authorization: Bearer <WORKER_TOKEN>`)
+
+#### List ONLY Assigned Events (Paginated)
+`GET /api/v1/workers/me/events?page=1&page_size=20` (`Authorization: Bearer <WORKER_TOKEN>`)
+- Returns only events assigned to the authenticated registered worker (with locations, roles, and assignments).
+
+#### Get Details of an Assigned Event
+`GET /api/v1/workers/me/events/{event_id}` (`Authorization: Bearer <WORKER_TOKEN>`)
+- Returns event info, locations/schedules, management staff, worker's teams, assignments, and worker's own payments.
+- Returns `403 Forbidden` if the worker is not assigned to `{event_id}`.
 
 ---
 
@@ -277,3 +308,4 @@ curl -X POST "https://api.cinigama.in/api/v1/events/52630/payments/<PAYMENT_UUID
 ```
 - Allowed `transaction_type` values: `"advance"`, `"balance"`, `"refund"`.
 - Automatically updates `advance_paid`, `remaining_amount`, `refund_amount`, `refund_status`, and `payment_status`.
+

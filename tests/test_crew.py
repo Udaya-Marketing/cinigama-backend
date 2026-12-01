@@ -259,3 +259,120 @@ async def test_full_crew_teams_locations_availability_and_payments_workflow(
     assert pay_ref["refund_amount"] == 5000.0
     assert pay_ref["refund_status"] == "processed"
     assert pay_ref["payment_status"] == "refunded"
+
+
+@pytest.mark.asyncio
+async def test_registered_worker_sees_only_assigned_events(
+    client: AsyncClient,
+    test_event,
+    organiser_headers: dict,
+    attendee_headers: dict,
+):
+    # 1. Create a second event (Event B) that the worker will NOT be assigned to
+    ev_b_res = await client.post(
+        "/api/v1/events",
+        json={"name": "Unassigned Secret Gala", "access_type": "public"},
+        headers=organiser_headers,
+    )
+    assert ev_b_res.status_code == 201
+    event_b_id = ev_b_res.json()["data"]["id"]
+
+    # 2. Register a worker via /api/v1/workers/register
+    reg_res = await client.post(
+        "/api/v1/workers/register",
+        json={
+            "full_name": "Suresh Photographer",
+            "mobile": "+919998887776",
+            "email": "suresh.worker@example.com",
+            "password": "WorkerPassword123!",
+            "address": "Namakkal",
+        },
+    )
+    assert reg_res.status_code == 201
+    reg_data = reg_res.json()["data"]
+    worker_id = reg_data["worker"]["id"]
+    worker_token = reg_data["token"]["access_token"]
+    worker_headers = {"Authorization": f"Bearer {worker_token}"}
+
+    # 3. Setup team & location on test_event (Event A), and assign Suresh ONLY to Event A
+    tt_res = await client.post(
+        "/api/v1/team-types",
+        json={"name": "Traditional Photography"},
+        headers=organiser_headers,
+    )
+    tt_id = tt_res.json()["data"]["id"]
+
+    loc_res = await client.post(
+        f"/api/v1/events/{test_event.id}/locations",
+        json={
+            "event_type": "Marriage",
+            "event_time": "6 AM to 11 AM",
+            "assemble_time": "5:30 AM",
+            "venue_name": "Kurinji Mahal",
+            "location": "Kurinji Mahal, Namakkal",
+        },
+        headers=organiser_headers,
+    )
+    assert loc_res.status_code == 201
+
+    team_res = await client.post(
+        f"/api/v1/events/{test_event.id}/teams",
+        json={"team_type_id": tt_id},
+        headers=organiser_headers,
+    )
+    team_id = team_res.json()["data"]["id"]
+
+    assign_res = await client.post(
+        f"/api/v1/events/{test_event.id}/crew",
+        json={"team_id": team_id, "worker_id": worker_id, "role_in_team": "Photographer"},
+        headers=organiser_headers,
+    )
+    assert assign_res.status_code == 201
+
+    # 4. Non-worker attendee CANNOT access worker endpoints or event crew details
+    att_me = await client.get("/api/v1/workers/me/events", headers=attendee_headers)
+    assert att_me.status_code == 403
+
+    att_locs = await client.get(f"/api/v1/events/{test_event.id}/locations", headers=attendee_headers)
+    assert att_locs.status_code == 403
+
+    unauth_locs = await client.get(f"/api/v1/events/{test_event.id}/locations")
+    assert unauth_locs.status_code == 401
+
+    # 5. Registered worker calling GET /workers/me/events sees ONLY Event A (not Event B)
+    my_events_res = await client.get("/api/v1/workers/me/events", headers=worker_headers)
+    assert my_events_res.status_code == 200
+    my_ev_data = my_events_res.json()
+    assert my_ev_data["total"] == 1
+    assert my_ev_data["items"][0]["event"]["id"] == str(test_event.id)
+
+    # 6. Registered worker calling GET /events sees ONLY Event A (not Event B even though Event B is public)
+    ev_list_res = await client.get("/api/v1/events", headers=worker_headers)
+    assert ev_list_res.status_code == 200
+    ev_ids = [e["id"] for e in ev_list_res.json()["items"]]
+    assert str(test_event.id) in ev_ids
+    assert event_b_id not in ev_ids
+
+    # 7. Registered worker CAN get full event details of Event A
+    detail_a = await client.get(f"/api/v1/workers/me/events/{test_event.id}", headers=worker_headers)
+    assert detail_a.status_code == 200
+    assert detail_a.json()["data"]["event"]["id"] == str(test_event.id)
+    assert len(detail_a.json()["data"]["locations"]) == 1
+    assert len(detail_a.json()["data"]["my_assignments"]) == 1
+
+    locs_a = await client.get(f"/api/v1/events/{test_event.id}/locations", headers=worker_headers)
+    assert locs_a.status_code == 200
+
+    # 8. Registered worker CANNOT get event details of Event B (unassigned) -> 403 Forbidden
+    detail_b = await client.get(f"/api/v1/workers/me/events/{event_b_id}", headers=worker_headers)
+    assert detail_b.status_code == 403
+
+    locs_b = await client.get(f"/api/v1/events/{event_b_id}/locations", headers=worker_headers)
+    assert locs_b.status_code == 403
+
+    teams_b = await client.get(f"/api/v1/events/{event_b_id}/teams", headers=worker_headers)
+    assert teams_b.status_code == 403
+
+    crew_b = await client.get(f"/api/v1/events/{event_b_id}/crew", headers=worker_headers)
+    assert crew_b.status_code == 403
+

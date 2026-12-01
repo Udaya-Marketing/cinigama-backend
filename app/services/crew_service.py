@@ -1,16 +1,18 @@
 import datetime
 import uuid
-from typing import List, Optional, Tuple
-from sqlalchemy import func, select
+from typing import List, Optional, Set, Tuple
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.config import settings
 from app.core.exceptions import (
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
     AppError,
 )
+from app.core.security import create_access_token, create_refresh_token, hash_password
 from app.models.crew import (
     CrewPayment,
     CrewPaymentTransaction,
@@ -38,9 +40,15 @@ from app.schemas.crew import (
     EventTeamUpdate,
     TeamTypeCreate,
     TeamTypeUpdate,
+    WorkerAssignedEventSummary,
     WorkerCreate,
+    WorkerEventDetailRead,
+    WorkerRegisterRequest,
+    WorkerRegisterResponse,
     WorkerUpdate,
 )
+from app.schemas.event import EventRead
+from app.schemas.token import TokenResponse
 from app.services.event_service import EventService
 
 
@@ -834,3 +842,316 @@ class CrewService:
         CrewService._recalculate_payment_fields(payment)
         await db.commit()
         return await CrewService.get_payment(db, event.id, payment.id)
+
+    # ==========================================
+    # 8. Registered Worker Auth & Assigned-Events-Only Access
+    # ==========================================
+    @staticmethod
+    async def register_worker(
+        db: AsyncSession,
+        data: WorkerRegisterRequest,
+    ) -> WorkerRegisterResponse:
+        """Register a worker with User credentials (role='worker') and link or create their Worker profile."""
+        clean_email = data.email.lower().strip()
+        clean_mobile = data.mobile.strip()
+
+        existing_user = await db.execute(select(User).where(User.email == clean_email))
+        if existing_user.scalar_one_or_none():
+            raise ConflictError("A user with this email address already exists")
+
+        # Check if a Worker profile already exists by mobile or email
+        w_stmt = select(Worker).where(
+            or_(Worker.mobile == clean_mobile, func.lower(Worker.email) == clean_email)
+        )
+        existing_worker = (await db.execute(w_stmt)).scalar_one_or_none()
+        if existing_worker and existing_worker.user_id is not None:
+            raise ConflictError("This worker is already registered to an account")
+
+        user = User(
+            id=uuid.uuid4(),
+            email=clean_email,
+            full_name=data.full_name.strip(),
+            password_hash=hash_password(data.password),
+            role="worker",
+            is_active=True,
+        )
+        db.add(user)
+        await db.flush()
+
+        if existing_worker:
+            existing_worker.user_id = user.id
+            if not existing_worker.email:
+                existing_worker.email = clean_email
+            if data.address and not existing_worker.address:
+                existing_worker.address = data.address
+            worker = existing_worker
+        else:
+            worker = Worker(
+                id=uuid.uuid4(),
+                user_id=user.id,
+                full_name=data.full_name.strip(),
+                mobile=clean_mobile,
+                email=clean_email,
+                address=data.address,
+                is_active=True,
+            )
+            db.add(worker)
+
+        await db.commit()
+        await db.refresh(worker)
+
+        token = TokenResponse(
+            access_token=create_access_token(subject=str(user.id), role=user.role),
+            refresh_token=create_refresh_token(subject=str(user.id)),
+            token_type="bearer",
+            expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        )
+        return WorkerRegisterResponse(worker=worker, token=token)
+
+    @staticmethod
+    async def get_worker_for_user(
+        db: AsyncSession,
+        current_user: User,
+    ) -> Worker:
+        """Resolve the Worker profile for the authenticated user, or raise 403 if not a registered worker."""
+        stmt = select(Worker).where(Worker.user_id == current_user.id)
+        worker = (await db.execute(stmt)).scalar_one_or_none()
+        if worker:
+            if not worker.is_active:
+                raise PermissionDeniedError("Worker profile is inactive")
+            return worker
+
+        # Fallback: match by email if worker was pre-created by organiser
+        stmt_email = select(Worker).where(
+            func.lower(Worker.email) == current_user.email.lower(),
+            Worker.user_id.is_(None),
+        )
+        worker = (await db.execute(stmt_email)).scalar_one_or_none()
+        if worker:
+            worker.user_id = current_user.id
+            await db.commit()
+            await db.refresh(worker)
+            if not worker.is_active:
+                raise PermissionDeniedError("Worker profile is inactive")
+            return worker
+
+        raise PermissionDeniedError("Only registered workers can access this resource")
+
+    @staticmethod
+    async def get_assigned_event_ids_for_worker(
+        db: AsyncSession,
+        worker_id: uuid.UUID,
+    ) -> Set[uuid.UUID]:
+        """Return all event IDs where this worker is assigned (crew, management staff, or team coordinator)."""
+        crew_ids = (
+            await db.execute(
+                select(EventCrewAssignment.event_id).where(EventCrewAssignment.worker_id == worker_id)
+            )
+        ).scalars().all()
+        staff_ids = (
+            await db.execute(
+                select(EventManagementStaff.event_id).where(EventManagementStaff.worker_id == worker_id)
+            )
+        ).scalars().all()
+        coord_ids = (
+            await db.execute(
+                select(EventTeam.event_id).where(EventTeam.coordinator_id == worker_id)
+            )
+        ).scalars().all()
+        return set(crew_ids) | set(staff_ids) | set(coord_ids)
+
+    @staticmethod
+    async def get_assigned_event_ids_for_user(
+        db: AsyncSession,
+        current_user: User,
+    ) -> Set[uuid.UUID]:
+        try:
+            worker = await CrewService.get_worker_for_user(db, current_user)
+        except PermissionDeniedError:
+            return set()
+        return await CrewService.get_assigned_event_ids_for_worker(db, worker.id)
+
+    @staticmethod
+    async def verify_event_crew_access(
+        db: AsyncSession,
+        event_id: uuid.UUID | str,
+        current_user: User,
+    ) -> Tuple[Event, Optional[Worker]]:
+        """Allow event organiser/admin OR a registered worker assigned to this specific event."""
+        event = await EventService.get_event_by_id(db, event_id)
+        if current_user.role == "admin" or event.organiser_id == current_user.id:
+            return event, None
+
+        worker = await CrewService.get_worker_for_user(db, current_user)
+        assigned_ids = await CrewService.get_assigned_event_ids_for_worker(db, worker.id)
+        if event.id not in assigned_ids:
+            raise PermissionDeniedError(
+                "Access denied: You are only allowed to view details of your assigned events"
+            )
+        return event, worker
+
+    @staticmethod
+    async def list_my_assigned_events(
+        db: AsyncSession,
+        current_user: User,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[WorkerAssignedEventSummary], int]:
+        """List only the events assigned to the authenticated registered worker."""
+        worker = await CrewService.get_worker_for_user(db, current_user)
+        assigned_ids = await CrewService.get_assigned_event_ids_for_worker(db, worker.id)
+        if not assigned_ids:
+            return [], 0
+
+        count_stmt = select(func.count(Event.id)).where(Event.id.in_(assigned_ids))
+        total = (await db.execute(count_stmt)).scalar_one()
+
+        ev_stmt = (
+            select(Event)
+            .where(Event.id.in_(assigned_ids))
+            .order_by(Event.created_at.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        events = list((await db.execute(ev_stmt)).scalars().all())
+        if not events:
+            return [], total
+
+        ev_ids = [e.id for e in events]
+
+        # Preload locations, assignments, staff roles, and coordinated teams for these events
+        locs = list(
+            (
+                await db.execute(
+                    select(EventLocation)
+                    .where(EventLocation.event_id.in_(ev_ids))
+                    .order_by(EventLocation.created_at.asc())
+                )
+            ).scalars().all()
+        )
+        assignments = list(
+            (
+                await db.execute(
+                    select(EventCrewAssignment)
+                    .where(
+                        EventCrewAssignment.event_id.in_(ev_ids),
+                        EventCrewAssignment.worker_id == worker.id,
+                    )
+                    .options(
+                        selectinload(EventCrewAssignment.worker),
+                        selectinload(EventCrewAssignment.team).selectinload(EventTeam.team_type),
+                        selectinload(EventCrewAssignment.event),
+                        selectinload(EventCrewAssignment.location),
+                    )
+                )
+            ).scalars().all()
+        )
+        staff_roles = list(
+            (
+                await db.execute(
+                    select(EventManagementStaff).where(
+                        EventManagementStaff.event_id.in_(ev_ids),
+                        EventManagementStaff.worker_id == worker.id,
+                    )
+                )
+            ).scalars().all()
+        )
+        coord_teams = list(
+            (
+                await db.execute(
+                    select(EventTeam).where(
+                        EventTeam.event_id.in_(ev_ids),
+                        EventTeam.coordinator_id == worker.id,
+                    )
+                )
+            ).scalars().all()
+        )
+
+        summaries: List[WorkerAssignedEventSummary] = []
+        for ev in events:
+            ev_locs = [l for l in locs if l.event_id == ev.id]
+            ev_assigns = [CrewService._to_assignment_read(a) for a in assignments if a.event_id == ev.id]
+            roles: List[str] = []
+            for a in ev_assigns:
+                label = a.role_in_team or a.team_name or "crew"
+                if label not in roles:
+                    roles.append(label)
+            for s in staff_roles:
+                if s.event_id == ev.id and s.role not in roles:
+                    roles.append(s.role)
+            for t in coord_teams:
+                if t.event_id == ev.id:
+                    label = f"team_coordinator:{t.team_name}"
+                    if label not in roles:
+                        roles.append(label)
+
+            summaries.append(
+                WorkerAssignedEventSummary(
+                    event=EventRead.model_validate(ev),
+                    roles_in_event=roles,
+                    locations=ev_locs,
+                    my_assignments=ev_assigns,
+                )
+            )
+
+        return summaries, total
+
+    @staticmethod
+    async def get_my_assigned_event_detail(
+        db: AsyncSession,
+        event_id: uuid.UUID | str,
+        current_user: User,
+    ) -> WorkerEventDetailRead:
+        """Get full details for a single event ONLY if the registered worker is assigned to it."""
+        worker = await CrewService.get_worker_for_user(db, current_user)
+        event = await EventService.get_event_by_id(db, event_id)
+        assigned_ids = await CrewService.get_assigned_event_ids_for_worker(db, worker.id)
+
+        if event.id not in assigned_ids:
+            raise PermissionDeniedError(
+                "Access denied: You are only allowed to view details of your assigned events"
+            )
+
+        locations = await CrewService.list_event_locations(db, event.id)
+        management_staff = await CrewService.list_management_staff(db, event.id)
+
+        my_assign_rows = list(
+            (
+                await db.execute(
+                    select(EventCrewAssignment)
+                    .where(
+                        EventCrewAssignment.event_id == event.id,
+                        EventCrewAssignment.worker_id == worker.id,
+                    )
+                    .options(
+                        selectinload(EventCrewAssignment.worker),
+                        selectinload(EventCrewAssignment.team).selectinload(EventTeam.team_type),
+                        selectinload(EventCrewAssignment.event),
+                        selectinload(EventCrewAssignment.location),
+                    )
+                )
+            ).scalars().all()
+        )
+        my_assignments = [CrewService._to_assignment_read(a) for a in my_assign_rows]
+        my_team_ids = {a.team_id for a in my_assign_rows}
+
+        all_teams = await CrewService.list_event_teams(db, event.id)
+        my_teams = [t for t in all_teams if t.id in my_team_ids or t.coordinator_id == worker.id]
+        coord_team_ids = {t.id for t in all_teams if t.coordinator_id == worker.id}
+
+        # Payments belonging to this worker (or teams they coordinate)
+        all_payments = await CrewService.list_event_payments(db, event.id)
+        my_payments = [
+            p
+            for p in all_payments
+            if p.worker_id == worker.id or (p.payment_scope == "team" and p.team_id in coord_team_ids)
+        ]
+
+        return WorkerEventDetailRead(
+            event=EventRead.model_validate(event),
+            locations=locations,
+            management_staff=management_staff,
+            my_teams=my_teams,
+            my_assignments=my_assignments,
+            my_payments=my_payments,
+        )

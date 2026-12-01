@@ -188,11 +188,21 @@ class EventService:
         query = select(Event)
         count_query = select(func.count(Event.id))
 
-        # Organisers only see their events unless admin
+        # Organisers only see their events; workers only see assigned events; attendees only see public active events
         if current_user:
             if current_user.role == "organiser":
                 query = query.where(Event.organiser_id == current_user.id)
                 count_query = count_query.where(Event.organiser_id == current_user.id)
+            elif current_user.role == "worker":
+                from app.services.crew_service import CrewService
+                assigned_ids = await CrewService.get_assigned_event_ids_for_user(db, current_user)
+                if not assigned_ids:
+                    return [], 0
+                query = query.where(Event.id.in_(assigned_ids))
+                count_query = count_query.where(Event.id.in_(assigned_ids))
+            elif current_user.role == "attendee":
+                query = query.where(Event.access_type == "public", Event.status == "active")
+                count_query = count_query.where(Event.access_type == "public", Event.status == "active")
         else:
             # Public listing only shows public active events
             query = query.where(Event.access_type == "public", Event.status == "active")

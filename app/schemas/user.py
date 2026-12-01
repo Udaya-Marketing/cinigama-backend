@@ -11,7 +11,7 @@ class UserBase(BaseModel):
 
 class UserCreate(UserBase):
     password: str = Field(..., min_length=8, max_length=128)
-    role: str = Field(default="organiser", pattern="^(admin|organiser|attendee)$")
+    role: str = Field(default="organiser", pattern="^(admin|organiser|attendee|worker)$")
 
 
 class UserLogin(BaseModel):

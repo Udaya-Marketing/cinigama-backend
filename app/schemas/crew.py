@@ -3,6 +3,9 @@ import uuid
 from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
+from app.schemas.event import EventRead
+from app.schemas.token import TokenResponse
+
 
 # ==========================================
 # 1. Team Types (Modifiable Categories)
@@ -47,10 +50,12 @@ class WorkerUpdate(BaseModel):
     address: Optional[str] = Field(None, max_length=2000)
     notes: Optional[str] = Field(None, max_length=2000)
     is_active: Optional[bool] = None
+    user_id: Optional[uuid.UUID] = None
 
 
 class WorkerRead(BaseModel):
     id: uuid.UUID
+    user_id: Optional[uuid.UUID] = None
     full_name: str
     mobile: str
     email: Optional[str] = None
@@ -61,6 +66,19 @@ class WorkerRead(BaseModel):
     updated_at: datetime.datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class WorkerRegisterRequest(BaseModel):
+    full_name: str = Field(..., min_length=2, max_length=255)
+    mobile: str = Field(..., min_length=7, max_length=30)
+    email: EmailStr
+    password: str = Field(..., min_length=8, max_length=128)
+    address: Optional[str] = Field(None, max_length=2000)
+
+
+class WorkerRegisterResponse(BaseModel):
+    worker: WorkerRead
+    token: TokenResponse
 
 
 # ==========================================
@@ -274,3 +292,23 @@ class CrewPaymentRead(BaseModel):
     updated_at: datetime.datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+# ==========================================
+# 8. Registered Worker Assigned Event Details
+# ==========================================
+class WorkerAssignedEventSummary(BaseModel):
+    event: EventRead
+    roles_in_event: List[str] = []
+    locations: List[EventLocationRead] = []
+    my_assignments: List[EventCrewAssignmentRead] = []
+
+
+class WorkerEventDetailRead(BaseModel):
+    event: EventRead
+    locations: List[EventLocationRead] = []
+    management_staff: List[EventManagementStaffRead] = []
+    my_teams: List[EventTeamRead] = []
+    my_assignments: List[EventCrewAssignmentRead] = []
+    my_payments: List[CrewPaymentRead] = []
+
